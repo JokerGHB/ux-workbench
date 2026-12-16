@@ -24,47 +24,18 @@ const JPEG_QUALITY = 62
 /**
  * 定位时的画质与像素密度。
  *
- * 定位场景只看一小块区域，体积有富余，所以拉高：
- * q62→q92 只多二十几 KB，2 倍密度让 12px 正文在缩到 41% 后仍有足够采样余量。
- * 实测 q92+2x 约 129KB（base64 后 173KB），单次点击换这个量是值得的。
- */
-const FOCUS_JPEG_QUALITY = 92
-const FOCUS_SCALE = 2
-
-/**
- * 算出该截哪一块 —— 目标模块四周留点上下文。
+ * 这里刻意不裁剪：定位只负责「滚到那一处」，画面仍然是整个视口。
+ * 早先为了把 12px 正文放大到看得清，定位时裁到目标周边再按 2 倍密度截，
+ * 结果是点一条缺陷，右栏整块画面被换成了近景 —— 用户失去上下文，
+ * 分不清这块在页面哪个位置，也没法自己接着滚动对照。
+ * 定位要的是「告诉我问题在哪」，不是「换一张我没见过的图」。
  *
- * 留白是为了让用户看清「这个模块在什么位置、周围是什么」，
- * 贴边裁会让人失去空间感。但留太多又退回整页缩略图，所以按视口的 62% 起。
+ * 不裁剪之后单张图更大，所以画质从 q92 降到 q76：面板里这张图始终按
+ * 栏宽等比缩放（约 41%），q76 在缩放后看不出差别；2 倍密度保留，
+ * 它给的是缩小时的采样余量，而不是「看起来被放大」。
  */
-function clipAround(rect, viewport) {
-  if (!rect || !(rect.w > 0) || !(rect.h > 0)) return null
-  const padX = Math.max(28, Math.round(viewport.width * 0.045))
-  const padY = Math.max(28, Math.round(viewport.height * 0.05))
-
-  // 至少保证 620x420 的视野，太小的元素（一个 24px 的按钮）也有上下文可看
-  const minW = Math.min(viewport.width, 620)
-  const minH = Math.min(viewport.height, 420)
-
-  let w = Math.min(viewport.width, Math.max(rect.w + padX * 2, minW))
-  let h = Math.min(viewport.height, Math.max(rect.h + padY * 2, minH))
-
-  // 以元素为中心，再夹进视口
-  let x = rect.x + rect.w / 2 - w / 2
-  let y = rect.y + rect.h / 2 - h / 2
-
-  const maxX = Math.max(0, viewport.width - w)
-  const maxY = Math.max(0, viewport.height - h)
-  x = Math.min(maxX, Math.max(0, x))
-  y = Math.min(maxY, Math.max(0, y))
-
-  return {
-    x: Math.round(x),
-    y: Math.round(y),
-    width: Math.round(Math.min(w, viewport.width - x)),
-    height: Math.round(Math.min(h, viewport.height - y))
-  }
-}
+const FOCUS_JPEG_QUALITY = 76
+const FOCUS_SCALE = 2
 
 /**
  * 往页面里注入的叠加层。
@@ -319,28 +290,21 @@ export function createPreviewPool({ loadPlaywright, ensureBrowser, resolveUrl, l
         await session.page.waitForTimeout(140)
       }
 
-      // 滚动后 rect 需要重算：页面位置变了，元素在文档里的坐标不变，
-      // 但如果元素是懒加载的，位置会变，所以以页面里真实的位置为准。
-      // 这里同时取文档坐标（画叠加层用）和视口坐标（截图 clip 用）：
-      // page.screenshot({clip}) 吃的是视口坐标，喂文档坐标会在滚动后裁错位置，
-      // 而且截出来还是一张看起来正常的图，很难发现。
+      // 滚动后 rect 需要重算：位置变了，而且元素若是懒加载的、滚动后才铺开，
+      // 坐标也会跟着变。所以以页面里真实的位置为准，不要用记录里的旧坐标。
       const resolved = selector
         ? await session.page.evaluate(`(() => {
             const el = document.querySelector(${JSON.stringify(selector)});
             if (!el) return null;
             const r = el.getBoundingClientRect();
             return {
-              doc: { x: Math.round(r.left + window.scrollX), y: Math.round(r.top + window.scrollY), w: Math.round(r.width), h: Math.round(r.height) },
-              view: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+              doc: { x: Math.round(r.left + window.scrollX), y: Math.round(r.top + window.scrollY), w: Math.round(r.width), h: Math.round(r.height) }
             };
           })()`).catch(() => null)
         : null
 
-      // 叠加层用文档坐标画（它自己按 scroll 换算到视口），clip 用视口坐标。
-      // 两个坐标系必须分开走，混用会在滚动后裁到别处。
+      // 叠加层用文档坐标画，它自己按 scroll 换算到视口。
       const activeDoc = resolved?.doc || rect || null
-      const activeView = resolved?.view
-        || (rect ? { x: rect.x, y: rect.y, w: rect.w, h: rect.h } : null)
 
       const list = markers.map((item) => ({
         ...item,
@@ -350,25 +314,24 @@ export function createPreviewPool({ loadPlaywright, ensureBrowser, resolveUrl, l
       await session.page.evaluate(overlayScript(list, activeKey, tag)).catch(() => {})
       await session.page.waitForTimeout(180)
 
-      // 关键：不要整页缩略图。
-      // 面板栏只有约 590px 宽，整页 1440px 压进去是 41%，12px 正文会变成 4.9px，
-      // 怎么调编码都救不回来 —— 必须少截一点、截大一点。
-      // 所以这里裁到目标模块周边，并按 2 倍像素密度截。
+      // 关键：整帧截，不裁剪。
+      // 定位的语义是「滚到那一处」，不是「换一张近景」。裁到目标周边会让
+      // 右栏画面整块跳变到一个陌生的局部，用户既不知道它在页面哪个位置，
+      // 也没法顺着往下看相邻模块 —— 而这恰恰是看不出问题的原因。
+      // 滚动 + 高亮框已经足以指出位置，画面本身保持整页视口不变。
       const viewport = session.page.viewportSize() || { width: 1440, height: 900 }
-      const clip = activeView ? clipAround(activeView, viewport) : null
       const buffer = await session.page.screenshot({
         type: 'jpeg',
         quality: FOCUS_JPEG_QUALITY,
         animations: 'disabled',
-        scale: 'device',
-        ...(clip ? { clip } : {})
+        scale: 'device'
       })
       return {
         image: `data:image/jpeg;base64,${buffer.toString('base64')}`,
-        width: Math.round((clip ? clip.width : viewport.width) * FOCUS_SCALE),
-        height: Math.round((clip ? clip.height : viewport.height) * FOCUS_SCALE),
+        width: Math.round(viewport.width * FOCUS_SCALE),
+        height: Math.round(viewport.height * FOCUS_SCALE),
         url: session.page.url(),
-        clipped: Boolean(clip),
+        clipped: false,
         scale: FOCUS_SCALE,
         found: Boolean(activeDoc)
       }
